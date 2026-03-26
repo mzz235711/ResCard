@@ -1,0 +1,413 @@
+"""
+pg_stats.py
+Connects to PostgreSQL, fetches column/table statistics from pg_stats / pg_class,
+runs EXPLAIN to get PG's estimated cardinality, and assembles the feature vector
+used by PG-Residual.
+
+Feature layout (total = feature_dim, default 128):
+  [0:32]   – global query features (pg_card, table count, join count, pred count …)
+  [32:80]  – aggregated column-level delta features (from pg_stats)
+  [80:112] – aggregated table-level features (correlation, multi-col selectivity)
+  [112:128]– join-level features (n_distinct ratios, join type flags …)
+
+All sub-vectors are zero-padded / truncated to their fixed slice.
+"""
+
+import re
+import math
+import numpy as np
+import psycopg2
+import psycopg2.extras
+from typing import Dict, List, Optional, Tuple
+
+
+# ─────────────────────────────────────────────
+# Connection helper
+# ─────────────────────────────────────────────
+
+class PGConnection:
+    def __init__(self, dsn: str):
+        """
+        dsn example: "host=localhost port=5432 dbname=mydb user=postgres password=secret"
+        """
+        self.dsn = dsn
+        self._conn = None
+
+    def connect(self):
+        self._conn = psycopg2.connect(self.dsn)
+        self._conn.set_session(autocommit=True)
+        print(f"[pg] connected to: {self.dsn}")
+
+    def close(self):
+        if self._conn:
+            self._conn.close()
+
+    def fetchall(self, sql: str, params=None) -> List[dict]:
+        with self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+
+    def fetchone(self, sql: str, params=None) -> Optional[dict]:
+        rows = self.fetchall(sql, params)
+        return rows[0] if rows else None
+
+
+# ─────────────────────────────────────────────
+# Statistics cache & retrieval
+# ─────────────────────────────────────────────
+
+class PGStatsFetcher:
+    """
+    Caches pg_stats and pg_class info to avoid repeated queries.
+    Exposes build_features(sql, meta, feature_dim) -> (np.ndarray, log_pg_card).
+    """
+
+    def __init__(self, pg_conn: PGConnection):
+        self.conn = pg_conn
+        self._col_stats_cache: Dict[Tuple[str, str], dict] = {}
+        self._table_stats_cache: Dict[str, dict] = {}
+
+    # ── Low-level fetchers ────────────────────────────────────────
+
+    def get_col_stats(self, table: str, col: str) -> dict:
+        key = (table.lower(), col.lower())
+        if key in self._col_stats_cache:
+            return self._col_stats_cache[key]
+
+        row = self.conn.fetchone("""
+            SELECT
+                null_frac,
+                n_distinct,
+                correlation,
+                most_common_freqs,
+                histogram_bounds,
+                avg_width
+            FROM pg_stats
+            WHERE tablename = %s AND attname = %s
+        """, (table.lower(), col.lower()))
+
+        stats = row if row else {}
+        self._col_stats_cache[key] = stats
+        return stats
+
+    def get_table_stats(self, table: str) -> dict:
+        table = table.lower()
+        if table in self._table_stats_cache:
+            return self._table_stats_cache[table]
+
+        row = self.conn.fetchone("""
+            SELECT
+                reltuples::bigint  AS row_count,
+                relpages           AS page_count,
+                relnatts           AS col_count
+            FROM pg_class
+            WHERE relname = %s AND relkind = 'r'
+        """, (table,))
+
+        stats = row if row else {"row_count": 1, "page_count": 1, "col_count": 1}
+        self._table_stats_cache[table] = stats
+        return stats
+
+    def get_pg_estimate(self, sql: str) -> float:
+        """Run EXPLAIN and return PG's top-level row estimate."""
+        try:
+            rows = self.conn.fetchall(f"EXPLAIN {sql}")
+            # First line looks like:  Seq Scan on t  (cost=... rows=NNN width=...)
+            first_line = rows[0].get("QUERY PLAN", "") if rows else ""
+            match = re.search(r"rows=(\d+)", first_line)
+            if match:
+                return max(1.0, float(match.group(1)))
+        except Exception as e:
+            print(f"[pg_stats] EXPLAIN failed: {e}")
+        return 1.0
+
+    # ── Feature construction ──────────────────────────────────────
+
+    def build_features(
+        self,
+        sql: str,
+        meta: dict,
+        feature_dim: int = 128,
+    ) -> Tuple[Optional[np.ndarray], float]:
+        """
+        Returns (feature_vector, log_pg_card).
+        Returns (None, 0) if PG estimate fails entirely.
+        """
+        pg_card = self.get_pg_estimate(sql)
+        log_pg = math.log1p(pg_card)
+
+        feat = np.zeros(feature_dim, dtype=np.float32)
+
+        # ── Slice 0:32  global query features ─────────────────────
+        tables    = meta.get("tables", [])
+        preds     = meta.get("predicates", [])
+        joins     = meta.get("join_edges", [])
+        n_tables  = len(tables)
+        n_preds   = len(preds)
+        n_joins   = len(joins)
+
+        feat[0] = _norm_log(pg_card)           # normalised log pg estimate
+        feat[1] = _norm(n_tables, 1, 20)       # table count
+        feat[2] = _norm(n_preds,  0, 30)       # predicate count
+        feat[3] = _norm(n_joins,  0, 20)       # join count
+
+        # avg selectivity of each table under its predicates
+        sel_list = []
+        for tbl in tables:
+            ts = self.get_table_stats(tbl)
+            rc = max(1, ts.get("row_count", 1))
+            # rough per-table sel from EXPLAIN sub-estimates (not always available)
+            sel_list.append(1.0 / rc)   # placeholder: uniform
+        feat[4] = float(np.mean(sel_list)) if sel_list else 0.0
+
+        # fraction of predicates that are range predicates
+        range_count = sum(1 for p in preds if p[2] in ("range", "lt", "lte", "gt", "gte"))
+        feat[5] = range_count / max(1, n_preds)
+
+        # ── Slice 32:80  column-level delta features ───────────────
+        col_feats = []
+        for (tbl, col, op, lo, hi) in preds:
+            cf = self._col_feature(tbl, col, op, lo, hi)
+            col_feats.append(cf)
+
+        col_block = _pool_rows(col_feats, 6)          # (mean, std, max) × 6 dims each → 48 dims
+        feat[32:32 + min(48, len(col_block))] = col_block[:48]
+
+        # ── Slice 80:112  table-level features ────────────────────
+        tbl_feats = []
+        for tbl in tables:
+            tf = self._table_feature(tbl, meta)
+            tbl_feats.append(tf)
+
+        tbl_block = _pool_rows(tbl_feats, 8)          # 8 dims × 4 = 32
+        feat[80:80 + min(32, len(tbl_block))] = tbl_block[:32]
+
+        # ── Slice 112:128  per-edge features (MAX_EDGES=4 × EDGE_DIM=4) ──
+        # Each group of 4 dims describes one join edge; unused slots = 0.
+        jf = self._edge_features(joins)
+        feat[112:128] = jf
+
+        return feat, log_pg
+
+    # ── Per-column feature (6-dim) ────────────────────────────────
+
+    def _col_feature(
+        self, table: str, col: str, op: str,
+        lo: Optional[float], hi: Optional[float],
+    ) -> np.ndarray:
+        stats = self.get_col_stats(table, col)
+        f = np.zeros(6, dtype=np.float32)
+
+        null_frac = float(stats.get("null_frac") or 0.0)
+        n_distinct = float(stats.get("n_distinct") or 0.0)
+        correlation = float(stats.get("correlation") or 0.0)
+        avg_width = float(stats.get("avg_width") or 4.0)
+
+        ts = self.get_table_stats(table)
+        row_count = max(1, ts.get("row_count", 1))
+
+        # effective distinct count
+        if n_distinct < 0:
+            eff_distinct = abs(n_distinct) * row_count
+        else:
+            eff_distinct = n_distinct if n_distinct > 0 else 1.0
+
+        # histogram-based selectivity estimate
+        hist_sel = _hist_selectivity(stats, op, lo, hi)
+
+        # MCF coverage (fraction of rows in most_common_vals)
+        mcf_total = 0.0
+        mcf = stats.get("most_common_freqs")
+        if mcf:
+            try:
+                mcf_total = sum(float(x) for x in mcf)
+            except Exception:
+                pass
+
+        f[0] = null_frac
+        f[1] = _norm_log(eff_distinct)
+        f[2] = (correlation + 1.0) / 2.0          # map [-1,1] -> [0,1]
+        f[3] = hist_sel
+        f[4] = mcf_total
+        f[5] = _norm_log(avg_width)
+        return f
+
+    # ── Per-table feature (8-dim) ─────────────────────────────────
+
+    def _table_feature(self, table: str, meta: dict) -> np.ndarray:
+        ts = self.get_table_stats(table)
+        f = np.zeros(8, dtype=np.float32)
+
+        row_count  = max(1, ts.get("row_count", 1))
+        page_count = max(1, ts.get("page_count", 1))
+        col_count  = max(1, ts.get("col_count", 1))
+
+        # columns queried on this table
+        queried_cols = [p[1] for p in meta.get("predicates", []) if p[0] == table]
+        n_queried = len(queried_cols)
+
+        # average correlation among queried columns (proxy for independence violation)
+        correlations = []
+        for c in queried_cols:
+            s = self.get_col_stats(table, c)
+            corr = s.get("correlation")
+            if corr is not None:
+                correlations.append(abs(float(corr)))
+
+        avg_corr = float(np.mean(correlations)) if correlations else 0.0
+
+        f[0] = _norm_log(row_count)
+        f[1] = _norm_log(page_count)
+        f[2] = _norm(col_count, 1, 100)
+        f[3] = _norm(n_queried, 0, col_count)
+        f[4] = avg_corr
+        f[5] = float(n_queried) / max(1, col_count)   # fraction of cols queried
+        # is this table a join hub? (appears in multiple join edges)
+        join_degree = sum(
+            1 for e in meta.get("join_edges", [])
+            if e[0] == table or e[2] == table
+        )
+        f[6] = _norm(join_degree, 0, 10)
+        f[7] = 1.0 if n_queried > 0 else 0.0
+        return f
+
+    # ── Per-edge features (4-dim each, up to MAX_EDGES=4 edges) ─────
+    #
+    # Layout of the 16-dim block:
+    #   [0:4]   edge 0,  [4:8]   edge 1,  [8:12]  edge 2,  [12:16] edge 3
+    # Unused edge slots remain zero (padding mask detected in EdgeNet).
+    #
+    # Each 4-dim edge vector:
+    #   [0] n_distinct ratio  min/max of the two sides  (balance, [0,1])
+    #   [1] FK-PK flag        1 if one side looks like a PK column
+    #   [2] log(|dom_A|)      normalised log distinct count of left key
+    #   [3] log(|dom_B|)      normalised log distinct count of right key
+    #
+    # Using only per-edge intrinsic features (no global join-count) so that
+    # the EdgeNet scores transfer across queries with different join counts.
+
+    def _edge_features(self, join_edges: list) -> np.ndarray:
+        MAX_EDGES = 4
+        EDGE_DIM  = 4
+        f = np.zeros(MAX_EDGES * EDGE_DIM, dtype=np.float32)
+
+        for i, (ta, ca, tb, cb) in enumerate(join_edges[:MAX_EDGES]):
+            sa  = self.get_col_stats(ta, ca)
+            sb  = self.get_col_stats(tb, cb)
+            tsa = self.get_table_stats(ta)
+            tsb = self.get_table_stats(tb)
+
+            rc_a = max(1, tsa.get("row_count", 1))
+            rc_b = max(1, tsb.get("row_count", 1))
+
+            nda_raw = float(sa.get("n_distinct") or 1.0)
+            ndb_raw = float(sb.get("n_distinct") or 1.0)
+            nda = (abs(nda_raw) * rc_a) if nda_raw < 0 else max(nda_raw, 1.0)
+            ndb = (abs(ndb_raw) * rc_b) if ndb_raw < 0 else max(ndb_raw, 1.0)
+
+            # [0] balance ratio
+            nd_ratio = min(nda, ndb) / max(nda, ndb)
+
+            # [1] FK-PK flag: left side looks like a PK
+            fkpk = 1.0 if (nda / rc_a) > 0.9 else 0.0
+
+            # [2], [3] normalised log distinct counts
+            log_nda = _norm_log(nda)
+            log_ndb = _norm_log(ndb)
+
+            base = i * EDGE_DIM
+            f[base + 0] = nd_ratio
+            f[base + 1] = fkpk
+            f[base + 2] = log_nda
+            f[base + 3] = log_ndb
+
+        return f
+
+
+# ─────────────────────────────────────────────
+# Helper utilities
+# ─────────────────────────────────────────────
+
+def _norm(x: float, lo: float, hi: float) -> float:
+    if hi == lo:
+        return 0.0
+    return float(np.clip((x - lo) / (hi - lo), 0.0, 1.0))
+
+
+def _norm_log(x: float) -> float:
+    """Map a positive value to [0,1] via log scaling (max assumed 1e12)."""
+    x = max(x, 1.0)
+    return float(np.clip(math.log(x) / math.log(1e12), 0.0, 1.0))
+
+
+def _hist_selectivity(stats: dict, op: str, lo: Optional[float], hi: Optional[float]) -> float:
+    """
+    Approximate selectivity from pg_stats histogram_bounds for a range predicate.
+    Falls back to 0.5 if histogram is absent.
+    """
+    hb = stats.get("histogram_bounds")
+    if not hb or lo is None:
+        return 0.5
+
+    try:
+        bounds = [float(v) for v in hb]
+    except Exception:
+        return 0.5
+
+    n_buckets = len(bounds) - 1
+    if n_buckets <= 0:
+        return 0.5
+
+    def bucket_frac(val: float) -> float:
+        """Fraction of histogram that is <= val."""
+        if val <= bounds[0]:
+            return 0.0
+        if val >= bounds[-1]:
+            return 1.0
+        for i in range(n_buckets):
+            if bounds[i] <= val <= bounds[i + 1]:
+                bucket_width = bounds[i + 1] - bounds[i]
+                frac_in_bucket = (val - bounds[i]) / max(bucket_width, 1e-9)
+                return (i + frac_in_bucket) / n_buckets
+        return 1.0
+
+    null_frac = float(stats.get("null_frac") or 0.0)
+    mcf_total = 0.0
+    mcf = stats.get("most_common_freqs")
+    if mcf:
+        try:
+            mcf_total = sum(float(x) for x in mcf)
+        except Exception:
+            pass
+    hist_coverage = 1.0 - null_frac - mcf_total
+
+    if op in ("eq",):
+        n_distinct = abs(float(stats.get("n_distinct") or 1.0)) or 1.0
+        sel = (1.0 / n_distinct) * hist_coverage
+    elif op in ("range", "between"):
+        lo_f = bucket_frac(lo)
+        hi_f = bucket_frac(hi) if hi is not None else 1.0
+        sel = (hi_f - lo_f) * hist_coverage
+    elif op in ("lte", "lt"):
+        sel = bucket_frac(lo) * hist_coverage
+    elif op in ("gte", "gt"):
+        sel = (1.0 - bucket_frac(lo)) * hist_coverage
+    else:
+        sel = 0.5
+
+    return float(np.clip(sel, 0.0, 1.0))
+
+
+def _pool_rows(rows: List[np.ndarray], row_dim: int) -> np.ndarray:
+    """
+    Given a list of row vectors, compute mean, std, max across rows.
+    Returns a vector of length row_dim * 3 (or zeros if empty).
+    """
+    out_dim = row_dim * 3
+    if not rows:
+        return np.zeros(out_dim, dtype=np.float32)
+    mat = np.stack(rows, axis=0)         # (N, row_dim)
+    mean = mat.mean(axis=0)
+    std  = mat.std(axis=0)
+    mx   = mat.max(axis=0)
+    return np.concatenate([mean, std, mx]).astype(np.float32)
