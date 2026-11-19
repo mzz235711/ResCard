@@ -6,6 +6,7 @@ parses queries, and builds feature tensors for PG-Residual.
 
 import re
 import time
+from pathlib import Path
 import torch
 import numpy as np
 from torch.utils.data import Dataset, DataLoader
@@ -316,6 +317,7 @@ def build_dataloaders(
     subquery_explain_max: int = 32,
     preserve_sql_case: bool = False,
     alias_aware_sql: bool = False,
+    test_feature_cache: str = "",
 ) -> Tuple[DataLoader, DataLoader]:
 
     train_pairs = read_sql_file(train_path, preserve_sql_case=preserve_sql_case)
@@ -336,13 +338,25 @@ def build_dataloaders(
     t1 = time.time()
     train_pg_timing = pg_stats_fetcher.pg_estimate_timing_delta(train_timing_start)
     test_timing_start = pg_stats_fetcher.pg_estimate_timing_snapshot()
-    test_ds = CardEstDataset(
-        test_pairs, pg_stats_fetcher, feature_dim,
-        include_pred_query_features=include_pred_query_features,
-        include_subquery_explain_features=include_subquery_explain_features,
-        subquery_explain_max=subquery_explain_max,
-        alias_aware_sql=alias_aware_sql,
-    )
+    cache_path = Path(test_feature_cache) if test_feature_cache else None
+    if cache_path is not None and cache_path.exists():
+        payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+        test_ds = CardEstDataset.__new__(CardEstDataset)
+        test_ds.samples = payload["samples"]
+        test_ds.pairs = test_pairs
+        print(f"[dataloader] loaded test features from {cache_path}")
+    else:
+        test_ds = CardEstDataset(
+            test_pairs, pg_stats_fetcher, feature_dim,
+            include_pred_query_features=include_pred_query_features,
+            include_subquery_explain_features=include_subquery_explain_features,
+            subquery_explain_max=subquery_explain_max,
+            alias_aware_sql=alias_aware_sql,
+        )
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"samples": test_ds.samples}, cache_path)
+            print(f"[dataloader] saved test features to {cache_path}")
     t2 = time.time()
     test_pg_timing = pg_stats_fetcher.pg_estimate_timing_delta(test_timing_start)
 

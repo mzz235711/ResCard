@@ -14,7 +14,7 @@ delta_C/delta_T first learn residuals that should be attributed to joins.
 Usage
 -----
 python train.py \
-    --dsn  "host=localhost port=5432 dbname=mydb user=postgres password=secret" \
+    --dsn  "host=localhost port=5432 dbname=mydb user=postgres" \
     --train train.sql --test test.sql \
     [--epochs 50] \
     [--huber_delta 2.0]  [--max_dj 3.0]
@@ -22,6 +22,7 @@ python train.py \
 
 import argparse
 import math
+import random
 import time
 import json
 from pathlib import Path
@@ -76,6 +77,8 @@ def parse_args():
     p.add_argument("--results_json", default="results.json")
     p.add_argument("--output_tag",   default="",
                    help="Optional prefix tag for exported qerror/pred_card files")
+    p.add_argument("--test_feature_cache", default="",
+                   help="Optional cache shared by runs using the same test workload and feature settings")
 
     # Model
     p.add_argument("--feature_dim",  type=int,   default=FEATURE_DIM,
@@ -164,6 +167,8 @@ def parse_args():
                    help="Ablation: remove global residual delta_G and adaptive prior blending")
     p.add_argument("--device",         default="cpu")
     p.add_argument("--num_workers",    type=int,   default=0)
+    p.add_argument("--seed",           type=int,   default=42,
+                   help="Random seed for model initialization and data shuffling")
 
     return p.parse_args()
 
@@ -929,6 +934,11 @@ def _build_single_loader(
 
 def main():
     args   = parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     preserve_sql_case = bool(args.preserve_sql_case or args.job_ceb_mode)
     alias_aware_sql = bool(args.alias_aware_sql or args.job_ceb_mode)
     device = resolve_device(args.device)
@@ -963,6 +973,7 @@ def main():
             subquery_explain_max=args.subquery_explain_max,
             preserve_sql_case=preserve_sql_case,
             alias_aware_sql=alias_aware_sql,
+            test_feature_cache=args.test_feature_cache,
         )
     else:
         print("[dataloader] building train/test loaders with separate PG stats fetchers")

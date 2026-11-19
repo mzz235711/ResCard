@@ -8,6 +8,18 @@ log(cardinality) = log(pg_estimate) + residual_correction
 
 The residual correction is decomposed into global, predicate-level, table-level, pairwise join-level, and higher-order join-graph components. This structure is intended to improve transfer from simple observed query structures to more complex or unseen join graphs whose local components are still represented in the training workload.
 
+## Publication and Reproducibility Status
+
+This repository contains research code. Recent STATS OOD reruns have not
+reproduced the manuscript's reported accuracy; the latest baseline rerun
+obtained median Q-error 7.65 rather than 4.52. Do not interpret the example
+commands as a verified reproduction of the paper's numbers. Results depend
+on the code revision, PostgreSQL statistics, augmentation and training settings.
+
+SQL workloads contain benchmark queries and cardinality labels, not database
+table contents. Obtain and load STATS, IMDB-CEB or DSB separately and respect
+their original licenses. No license for third-party data is granted here.
+
 ## Repository Layout
 
 ```text
@@ -65,17 +77,54 @@ PostgreSQL must be running and the target database should already contain the be
 
 ## Quick Start
 
-Run one of the prepared experiment scripts from `source_code/`:
+### One-command run after database preparation
+
+Use Python 3.10 on Linux (with venv/pip). After configuring `PGHOST`, `PGPORT`,
+`PGUSER` and authentication, run:
 
 ```bash
-cd source_code
-bash run_stats.sh
+bash run.sh stats
+# Alternatively: bash run.sh job
+# Alternatively: bash run.sh dsb
+```
+
+The script creates `.venv`, installs pinned dependencies and trains/evaluates
+using `configs/<dataset>_ood.json`. CPU is the default; append `--device cuda`
+for a compatible GPU installation. Additional training flags override presets.
+Model and metrics go to `outputs/<dataset>/`; another run replaces those files.
+This evaluates cardinality accuracy, not optimizer-integrated E2E execution.
+
+We use the modified PostgreSQL 13.1 from
+[End-to-End-CardEst-Benchmark](https://github.com/Nathaniel-Han/End-to-End-CardEst-Benchmark).
+The same repository supplies simplified STATS data and schema/loading/index
+scripts. Prepare databases following its instructions and run `ANALYZE`.
+Our SQL expects numeric Unix-time timestamp columns, so check the imported
+schema and convert timestamp columns as needed. The table data are external;
+all six training/testing SQL workloads below are included in this repository.
+
+Default database names are `stats`, `imdb_full`, and `dsb`; use `PGDATABASE` or
+`--dsn` to override. SQL generation is enabled only by
+`--generate_multi_join_sql`; `gen_sql_samples` alone does not activate it.
+
+### Manual environment setup
+
+Install dependencies and configure your local PostgreSQL connection:
+
+```bash
+python3 -m pip install -r requirements.txt
+export PGHOST=localhost
+export PGPORT=5432
+export PGUSER=postgres
+# Use ~/.pgpass or PGPASSWORD for authentication; never commit credentials.
+python3 scripts/run_ood.py stats --output-dir outputs/stats \
+  --epochs 60 --batch_size 256 --hidden_dim 64 \
+  --include_pred_query_features --augment B --seed 42 --device cpu
 ```
 
 For a custom workload:
 
 ```bash
-python3 train.py \
+python3 source_code/train.py \
   --dsn "host=<host> port=<port> dbname=<database> user=<user>" \
   --train path/to/train.sql \
   --test path/to/test.sql \
@@ -125,12 +174,11 @@ The model supports component-level ablations:
 --disable_global_level
 ```
 
-Prepared scripts are available for STATS, DSB, and JOB/CEB workloads:
+The portable launcher also accepts these dataset names:
 
 ```bash
-bash run_stats_ablation.sh
-bash run_dsb_ablation.sh
-bash run_job_ablation.sh
+python3 scripts/run_ood.py job --output-dir outputs/job --device cpu
+python3 scripts/run_ood.py dsb --output-dir outputs/dsb --device cpu
 ```
 
 ## Notes
@@ -138,3 +186,25 @@ bash run_job_ablation.sh
 ResCard learns residual corrections on top of PostgreSQL rather than replacing PostgreSQL entirely. Therefore, PostgreSQL estimates are both input features and part of the end-to-end inference cost.
 
 For reproducible experiments, keep the same PostgreSQL statistics, train/test workload files, random seeds, and feature flags across runs.
+
+## OOD Workloads
+
+Paths below are relative to `workloads/`. Database names are defaults and can
+be overridden with `PGDATABASE` or `--dsn`.
+
+| Dataset | Train | Test | Default database |
+|---|---|---|---|
+| STATS | `stats/varying_table_queries/queries_23_tables/filter_queries_23_tables_withcard.sql` (4,000) | `stats/varying_table_queries/queries_456_tables/filter_queries_456_tables_withcard.sql` (4,007) | `stats` |
+| IMDB-CEB | `job/ceb_train_6_10_20_with_all_subqueries.sql` (1,859) | `job/ceb_test_11_16_20_with_all_subqueries.sql` (18,743) | `imdb_full` |
+| DSB | `dsb/dsb_train_pg.sql` | `dsb/dsb_test_pg.sql` | `dsb` |
+
+## Clean GitHub Export
+
+Run `python3 scripts/prepare_github_release.py` to export core Python code,
+six OOD workload files and documentation into `github_release/`. Historical
+results, checkpoints, local environments, reviewer correspondence and third-party
+repositories are excluded. Existing local files and Git history are preserved.
+The original checkout already tracks generated files, so `.gitignore` alone
+does not remove those from its history. Inspect and publish the clean export
+as a new repository, or explicitly curate the existing index before publishing.
+The export does not include the historical shell launchers listed above.

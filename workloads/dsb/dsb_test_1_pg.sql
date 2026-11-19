@@ -1,1 +1,0 @@
-SELECT COUNT(*) FROM date_dim d,household_demographics hd,store s,store_sales ss WHERE d.d_date_sk=ss.ss_sold_date_sk AND hd.hd_demo_sk=ss.ss_hdemo_sk AND s.s_store_sk=ss.ss_store_sk AND hd.hd_vehicle_count<=0 AND ss.ss_list_price=215;||380158

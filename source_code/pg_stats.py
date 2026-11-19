@@ -115,7 +115,7 @@ def _solve_agm(pair_edges, table_row_counts, max_pairs=6):
 class PGConnection:
     def __init__(self, dsn: str):
         """
-        dsn example: "host=localhost port=5432 dbname=mydb user=postgres password=secret"
+        dsn example: "host=localhost port=5432 dbname=mydb user=postgres"
         """
         self.dsn = dsn
         self._conn = None
@@ -123,7 +123,7 @@ class PGConnection:
     def connect(self):
         self._conn = psycopg2.connect(self.dsn)
         self._conn.set_session(autocommit=True)
-        print(f"[pg] connected to: {self.dsn}")
+        print("[pg] connected")
 
     def close(self):
         if self._conn:

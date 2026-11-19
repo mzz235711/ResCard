@@ -1,5 +1,0 @@
-model_training_seconds=1354.422578
-total_epoch_loop_seconds=1354.422578
-query_inference_seconds=5.657666
-query_inference_ms_per_query=2.828833
-num_test_queries=2000
